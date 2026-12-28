@@ -10,6 +10,8 @@ import win32print
 import win32ui
 import win32con
 import threading
+import sqlite3
+import csv
 
 # Thử import thư viện qrcode hỗ trợ tạo mã QR
 try:
@@ -36,7 +38,10 @@ def get_basket_name(category, is_spx=True):
     if pd.isna(category) or not category or str(category).strip().lower() in ['none', 'nan', '']:
         return "KO PHÂN LOẠI"
     cat_str = str(category).strip()
-    return CATEGORY_MAPPING.get(cat_str, cat_str)
+    category_lookup = {key.casefold(): value for key, value in CATEGORY_MAPPING.items()}
+    basket_lookup = {name.casefold(): name for name in PREDEFINED_BASKETS}
+    mapped_name = category_lookup.get(cat_str.casefold(), cat_str)
+    return basket_lookup.get(mapped_name.casefold(), mapped_name)
 
 PREDEFINED_BASKETS = [
     'cb450',
@@ -122,83 +127,122 @@ def voice(voice_name):
         print(f"Lỗi âm thanh: {e}")
 
 # ========================================================================================
-# LOGIC LƯU TRỮ OFFLINE CSV
+# OFFLINE SQLITE STORAGE
 # ========================================================================================
-def log_scan_csv(is_spx, ma_vc, phan_loai, gio_nhan, ma_ro="", status="Chưa Submit"):
-    filename = "backup_spx.csv" if is_spx else "backup_ghn.csv"
-    new_row = pd.DataFrame([{
-        "Mã Vận Chuyển": str(ma_vc).strip(),
-        "Phân Loại": str(phan_loai).strip(),
-        "Giờ Nhận": str(gio_nhan).strip(),
-        "Mã Rổ": str(ma_ro).strip(),
-        "Trạng Thái Submit": str(status).strip()
-    }])
-    if not os.path.exists(filename):
-        new_row.to_csv(filename, index=False, encoding='utf-8-sig')
-    else:
-        new_row.to_csv(filename, mode='a', header=False, index=False, encoding='utf-8-sig')
+OFFLINE_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "offline_backup.db")
+_offline_db_lock = threading.RLock()
 
-def update_csv_after_submit(is_spx, ma_vc_list, ma_ro):
-    filename = "backup_spx.csv" if is_spx else "backup_ghn.csv"
-    if os.path.exists(filename):
+
+def _offline_connection():
+    db = sqlite3.connect(OFFLINE_DB_PATH, timeout=30)
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA synchronous=FULL")
+    db.execute("""CREATE TABLE IF NOT EXISTS offline_orders (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        carrier TEXT NOT NULL, tracking_no TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT '', received_at TEXT NOT NULL DEFAULT '',
+        basket_id TEXT NOT NULL DEFAULT '', submit_status TEXT NOT NULL DEFAULT 'Ch\u01b0a Submit',
+        UNIQUE(carrier, tracking_no, received_at))""")
+    db.commit()
+    return db
+
+
+def migrate_csv_backups_to_sqlite():
+    headers = ["M\u00e3 V\u1eadn Chuy\u1ec3n", "Ph\u00e2n Lo\u1ea1i", "Gi\u1edd Nh\u1eadn", "M\u00e3 R\u1ed5", "Tr\u1ea1ng Th\u00e1i Submit"]
+    with _offline_db_lock:
+        db = _offline_connection()
         try:
-            df = pd.read_csv(filename, encoding='utf-8-sig', dtype=str)
-            ma_vc_set = set(str(x).strip() for x in ma_vc_list)
-            
-            mask = (
-                df['Mã Vận Chuyển'].astype(str).str.strip().isin(ma_vc_set)
-                & (df['Trạng Thái Submit'].astype(str).str.strip() == 'Chưa Submit')
-            )
-            df.loc[mask, 'Trạng Thái Submit'] = 'Đã Submit'
-            df.loc[mask, 'Mã Rổ'] = str(ma_ro)
-            
-            df.to_csv(filename, index=False, encoding='utf-8-sig')
-            print(f"✅ Đã cập nhật file CSV offline [{filename}] sang trạng thái 'Đã Submit'.")
-        except Exception as e:
-            print(f"Lỗi đồng bộ file CSV offline: {e}")
+            for is_spx, filename in ((True, "backup_spx.csv"), (False, "backup_ghn.csv")):
+                path = os.path.join(os.path.dirname(os.path.abspath(__file__)), filename)
+                if not os.path.exists(path):
+                    continue
+                with open(path, encoding="utf-8-sig", newline="") as f:
+                    reader = csv.DictReader(f)
+                    if reader.fieldnames != headers:
+                        raise ValueError(f"Sai c\u1ea5u tr\u00fac file backup c\u0169: {filename}")
+                    records = [("SPX" if is_spx else "GHN",
+                        str(r.get(headers[0], "") or "").strip(),
+                        str(r.get(headers[1], "") or "").strip(),
+                        str(r.get(headers[2], "") or "").strip(),
+                        str(r.get(headers[3], "") or "").strip(),
+                        str(r.get(headers[4], "Ch\u01b0a Submit") or "Ch\u01b0a Submit").strip())
+                        for r in reader]
+                with db:
+                    db.executemany("""INSERT OR IGNORE INTO offline_orders
+                        (carrier, tracking_no, category, received_at, basket_id, submit_status)
+                        VALUES (?, ?, ?, ?, ?, ?)""", records)
+                os.remove(path)
+                print(f"Đã chuyển {len(records)} dòng từ {filename} sang SQLite; đã xóa CSV cũ.")
+        finally:
+            db.close()
+
+
+def log_scan_offline(is_spx, ma_vc, phan_loai, gio_nhan, ma_ro="", status="Ch\u01b0a Submit"):
+    with _offline_db_lock:
+        db = _offline_connection()
+        try:
+            with db:
+                db.execute("""INSERT OR IGNORE INTO offline_orders
+                    (carrier, tracking_no, category, received_at, basket_id, submit_status)
+                    VALUES (?, ?, ?, ?, ?, ?)""",
+                    ("SPX" if is_spx else "GHN", str(ma_vc).strip(), str(phan_loai).strip(),
+                     str(gio_nhan).strip(), str(ma_ro).strip(), str(status).strip()))
+        finally:
+            db.close()
+
+
+def update_offline_after_submit(is_spx, ma_vc_list, ma_ro):
+    numbers = sorted(set(str(x).strip() for x in ma_vc_list))
+    if not numbers:
+        return
+    marks = ",".join("?" for _ in numbers)
+    with _offline_db_lock:
+        db = _offline_connection()
+        try:
+            with db:
+                db.execute(f"UPDATE offline_orders SET submit_status='\u0110\u00e3 Submit', basket_id=? "
+                    f"WHERE carrier=? AND submit_status='Ch\u01b0a Submit' AND tracking_no IN ({marks})",
+                    [str(ma_ro), "SPX" if is_spx else "GHN", *numbers])
+        finally:
+            db.close()
+
 
 def load_offline_backup(is_spx):
-    filename = "backup_spx.csv" if is_spx else "backup_ghn.csv"
-    if not os.path.exists(filename):
-        return
     try:
-        df = pd.read_csv(filename, encoding='utf-8-sig', dtype=str).fillna('')
-        df_pending = df[df['Trạng Thái Submit'].astype(str).str.strip() == 'Chưa Submit']
-        
+        migrate_csv_backups_to_sqlite()
+        carrier = "SPX" if is_spx else "GHN"
+        with _offline_db_lock:
+            db = _offline_connection()
+            try:
+                pending = db.execute("SELECT tracking_no, category, received_at, basket_id "
+                    "FROM offline_orders WHERE carrier=? AND submit_status='Ch\u01b0a Submit' ORDER BY id",
+                    (carrier,)).fetchall()
+            finally:
+                db.close()
         tree_widget = tree if is_spx else tree2
         baskets_data = baskets_data_spx if is_spx else baskets_data_ghn
         baskets_ui = baskets_ui_spx if is_spx else baskets_ui_ghn
         global countspx, countghn
-        
-        for _, row in df_pending.iterrows():
-            ma_vc = str(row['Mã Vận Chuyển']).strip()
-            fn = str(row['Phân Loại']).strip()
-            gio = str(row['Giờ Nhận']).strip()
-            ma_ro = str(row['Mã Rổ']).strip()
-            
+        for ma_vc, fn, gio, ma_ro in pending:
             tree_widget.insert('', 'end', values=(ma_vc, fn, gio, ma_ro))
-            
-            if not ma_ro or "Lỗi mạng" in ma_ro:
+            if not ma_ro or "L\u1ed7i m\u1ea1ng" in ma_ro:
                 basket_name = get_basket_name(fn, is_spx)
-                if basket_name not in baskets_data:
-                    baskets_data[basket_name] = []
+                baskets_data.setdefault(basket_name, [])
+                if basket_name not in baskets_ui:
+                    create_basket_ui(is_spx=is_spx, basket_name=basket_name)
                 baskets_data[basket_name].append(ma_vc)
-                
                 if is_spx: countspx += 1
                 else: countghn += 1
-                
-        for b_name in baskets_data:
-            if b_name in baskets_ui:
-                baskets_ui[b_name].configure(text=str(len(baskets_data[b_name])))
-                
+        for b_name, label in baskets_ui.items():
+            label.configure(text=str(len(baskets_data.get(b_name, []))))
         if is_spx: qtyspx.configure(text=str(countspx))
         else: qtyghn.configure(text=str(countghn))
-        print(f"♻️ Đã khôi phục thành công các đơn tồn đọng từ file CSV offline của {'SPX' if is_spx else 'GHN'}!")
+        print(f"Đã khôi phục {len(pending)} đơn tồn từ SQLite ({carrier}).")
     except Exception as e:
-        print(f"Lỗi trong quá trình đọc file khôi phục dữ liệu: {e}")
+        print(f"Lỗi SQLite offline: {e}")
+        messagebox.showerror("L\u1ed7i d\u1eef li\u1ec7u offline",
+            f"Không thể chuyển/đọc backup SQLite. CSV cũ (nếu có) vẫn được giữ khi chuyển lỗi.\n\n{e}")
 
-# ========================================================================================
-# CHỨC NĂNG IN NHÃN MÁY NHIỆT KHỔ LỚN 10cm x 5cm
 # ========================================================================================
 def print_basket_label(basket_id, qty=0):
     try:
@@ -470,21 +514,12 @@ def submit_basket(is_spx, basket_name):
             return
 
         # Printer failures are separate from Google Sheets upload status.
-        update_csv_after_submit(is_spx, tns, b_id)
+        update_offline_after_submit(is_spx, tns, b_id)
 
     # Start both operations right away. Printing no longer waits for the
     # Google Sheets network request to finish.
     threading.Thread(target=print_basket_label, args=(basket_id,), kwargs={"qty": total_qty}, daemon=True).start()
     threading.Thread(target=_async_submit_worker, args=(rows_to_upload, tns_in_basket, basket_id, total_qty), daemon=True).start()
-
-def retry_all_pending_baskets(is_spx):
-    baskets_data = baskets_data_spx if is_spx else baskets_data_ghn
-    active_baskets = [b for b, items in baskets_data.items() if len(items) > 0]
-    if not active_baskets:
-        messagebox.showinfo("Thông báo", "Không tìm thấy rổ hàng tồn đọng nào cần đồng bộ!")
-        return
-    for b_name in active_baskets:
-        submit_basket(is_spx, b_name)
 
 def create_basket_ui(is_spx, basket_name):
     parent_frame = baskets_frame_spx if is_spx else baskets_frame_ghn
@@ -563,15 +598,16 @@ def save_spx(event):
         basket_name = get_basket_name(fn, is_spx=True)
         if basket_name not in baskets_data_spx:
             baskets_data_spx[basket_name] = []
+        if basket_name not in baskets_ui_spx:
             create_basket_ui(is_spx=True, basket_name=basket_name)
-            
+
         baskets_data_spx[basket_name].append(return_tn_spx)
         baskets_ui_spx[basket_name].configure(text=str(len(baskets_data_spx[basket_name])))
         
         countspx += 1
         qtyspx.configure(text=str(countspx))
         
-        log_scan_csv(is_spx=True, ma_vc=return_tn_spx, phan_loai=fn, gio_nhan=str(now), ma_ro="", status="Chưa Submit")
+        log_scan_offline(is_spx=True, ma_vc=return_tn_spx, phan_loai=fn, gio_nhan=str(now), ma_ro="", status="Chưa Submit")
         tree.insert('', 'end', values=(return_tn_spx, fn, str(now), ""))
         tree.see(tree.get_children()[-1])
         
@@ -639,15 +675,16 @@ def save_ghn(event):
         basket_name = get_basket_name(fn, is_spx=False)
         if basket_name not in baskets_data_ghn:
             baskets_data_ghn[basket_name] = []
+        if basket_name not in baskets_ui_ghn:
             create_basket_ui(is_spx=False, basket_name=basket_name)
-            
+
         baskets_data_ghn[basket_name].append(return_tn_ghn)
         baskets_ui_ghn[basket_name].configure(text=str(len(baskets_data_ghn[basket_name])))
         
         countghn += 1
         qtyghn.configure(text=str(countghn))
         
-        log_scan_csv(is_spx=False, ma_vc=return_tn_ghn, phan_loai=fn, gio_nhan=str(now), ma_ro="", status="Chưa Submit")
+        log_scan_offline(is_spx=False, ma_vc=return_tn_ghn, phan_loai=fn, gio_nhan=str(now), ma_ro="", status="Chưa Submit")
         tree2.insert('', 'end', values=(return_tn_ghn, fn, str(now), ""))
         tree2.see(tree2.get_children()[-1])
         
@@ -662,7 +699,7 @@ def save_ghn(event):
 ctk.set_appearance_mode("dark")  
 ctk.set_default_color_theme("blue")  
 root = ctk.CTk()
-root.title("Return Reverse Voice v3.3 - Dò STT Rổ Tự Động Tối Ưu Tốc Độ")
+root.title("Return Reverse Nhận Hàng Github DTB")
 root.geometry("1350x760") 
 
 style = ttk.Style()
@@ -745,9 +782,6 @@ v_scrollbar_spx = ttk.Scrollbar(tree_container_spx, orient="vertical", command=t
 tree.configure(yscrollcommand=v_scrollbar_spx.set)
 v_scrollbar_spx.pack(side="right", fill="y")
 
-button_sync_spx = ctk.CTkButton(main_frame_spx, text="THỬ LẠI / ĐỒNG BỘ CÁC ĐƠN LỖI MẠNG LÊN GOOGLE SHEET", font=('Arial', 13, 'bold'),
-                               height=38, fg_color="#1e3a8a", hover_color="#1e40af", command=lambda: retry_all_pending_baskets(is_spx=True))
-button_sync_spx.grid(row=5, column=0, columnspan=2, padx=10, pady=10, sticky="ew")
 
 # ================= TAB 2: GHN =================
 tab2 = tabview.tab("GHN")
@@ -800,9 +834,6 @@ v_scrollbar_ghn = ttk.Scrollbar(tree_container_ghn, orient="vertical", command=t
 tree2.configure(yscrollcommand=v_scrollbar_ghn.set)
 v_scrollbar_ghn.pack(side="right", fill="y")
 
-button_sync_ghn = ctk.CTkButton(main_frame_ghn, text="THỬ LẠI / ĐỒNG BỘ CÁC ĐƠN LỖI MẠNG LÊN GOOGLE SHEET", font=('Arial', 13, 'bold'),
-                               height=38, fg_color="#1e3a8a", hover_color="#1e40af", command=lambda: retry_all_pending_baskets(is_spx=False))
-button_sync_ghn.grid(row=5, column=0, columnspan=2, padx=10, pady=10, sticky="ew")
 
 # ================= KHỞI TẠO RỔ & KHÔI PHỤC DỮ LIỆU =================
 for b_name in PREDEFINED_BASKETS:
